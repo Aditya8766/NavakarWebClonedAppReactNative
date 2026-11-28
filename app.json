@@ -1,4 +1,20 @@
 {
   "name": "NavkarAgenciesApp",
-  "displayName": "NavkarAgenciesApp"
+  "displayName": "Navkar Agencies – Furniture & Electronics",
+  "expo": {
+    "name": "Navkar Agencies – Furniture & Electronics",
+    "slug": "navkar-agencies-app",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "android": {
+      "package": "com.navkaragenciesapp"
+    },
+    "plugins": ["expo-notifications"],
+    "extra": {
+      "alertApiBaseUrl": "http://192.168.1.4:4000/api",
+      "eas": {
+        "projectId": ""
+      }
+    }
+  }
 }

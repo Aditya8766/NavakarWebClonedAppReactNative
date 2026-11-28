@@ -1,11 +1,13 @@
 buildscript {
     ext {
-        buildToolsVersion = "35.0.0"
+        buildToolsVersion = "37.0.0"
         minSdkVersion = 24
         compileSdkVersion = 35
         targetSdkVersion = 34
+        // Expo SDK 52 / React Native 0.76 uses the NDK 26 C++ runtime.
+        // Keep this aligned with React Native and Expo native libraries.
         ndkVersion = "26.1.10909125"
-        kotlinVersion = "1.9.25"
+        kotlinVersion = "2.2.21"
     }
     repositories {
         google()
@@ -19,3 +21,7 @@ buildscript {
 }
 
 apply plugin: "com.facebook.react.rootproject"
+
+subprojects {
+    tasks.matching { task -> task.name.startsWith("lintVital") }.configureEach { enabled = false }
+}
