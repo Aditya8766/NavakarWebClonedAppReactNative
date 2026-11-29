@@ -28,15 +28,16 @@
   <script>
     const $ = id => document.getElementById(id);
     let token = localStorage.getItem('navkar_admin_token') || '';
+    const apiRoot = location.pathname.startsWith('/prod/') ? '/prod/api' : '/api';
     let currentAlerts = [];
     let customerSearchTimer;
     let customerRequestSequence = 0;
-    const api = async (path, options = {}) => { const headers = {'content-type':'application/json', ...(options.headers || {})}; if(token) headers.authorization = 'Bearer ' + token; const response = await fetch('/api' + path, {...options, headers, cache:'no-store'}); if(response.status === 401){logout(); throw new Error('Session expired.');} if(response.status === 204) return null; const body = await response.json().catch(() => ({})); if(!response.ok) throw new Error(body.error || 'Request failed.'); return body; };
+    const api = async (path, options = {}) => { const headers = {'content-type':'application/json', ...(options.headers || {})}; if(token) headers.authorization = 'Bearer ' + token; const response = await fetch(apiRoot + path, {...options, headers, cache:'no-store'}); if(response.status === 401){logout(); throw new Error('Session expired.');} if(response.status === 204) return null; const body = await response.json().catch(() => ({})); if(!response.ok) throw new Error(body.error || 'Request failed.'); return body; };
     const localValue = date => { const d = new Date(date); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
     const defaultDates = () => { const now = new Date(); const end = new Date(now.getTime() + 2*86400000); $('startDate').value = localValue(now); $('expiryDate').value = localValue(end); };
     function showDashboard(){ $('loginView').classList.add('hidden'); $('dashboardView').classList.remove('hidden'); defaultDates(); loadAlerts(); loadCustomers(); loadNotificationHistory(); }
     function logout(){ token=''; localStorage.removeItem('navkar_admin_token'); $('dashboardView').classList.add('hidden'); $('loginView').classList.remove('hidden'); }
-    $('loginForm').addEventListener('submit', async event => { event.preventDefault(); $('loginError').textContent=''; try { const result = await fetch('/api/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:$('username').value,password:$('password').value})}); const body=await result.json(); if(!result.ok) throw new Error(body.error||'Invalid login'); token=body.token; localStorage.setItem('navkar_admin_token',token); showDashboard(); } catch(error){ $('loginError').textContent=error.message; } });
+    $('loginForm').addEventListener('submit', async event => { event.preventDefault(); $('loginError').textContent=''; try { const result = await fetch(apiRoot + '/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:$('username').value,password:$('password').value})}); const body=await result.json(); if(!result.ok) throw new Error(body.error||'Invalid login'); token=body.token; localStorage.setItem('navkar_admin_token',token); showDashboard(); } catch(error){ $('loginError').textContent=error.message; } });
     $('logoutButton').onclick=logout; $('refreshButton').onclick=loadAlerts; $('cancelEdit').onclick=resetForm;
     $('sendPush').onclick=sendNotification; $('refreshCustomers').onclick=loadCustomers; $('customerSearch').addEventListener('input',()=>{customerRequestSequence++;clearTimeout(customerSearchTimer);customerSearchTimer=setTimeout(loadCustomers,350);});
     ['productName','durationDays','message'].forEach(id => $(id).addEventListener('input', updatePreview));

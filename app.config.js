@@ -9,5 +9,9 @@ module.exports = ({ config }) => {
       googleServicesFile:
         process.env.GOOGLE_SERVICES_JSON || './google-services.json',
     },
+    extra: {
+      ...expoConfig.extra,
+      alertApiBaseUrl: process.env.EXPO_PUBLIC_ALERT_API_URL || expoConfig.extra?.alertApiBaseUrl,
+    },
   };
 };

@@ -6,17 +6,24 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "dev": "node --watch src/index.js"
+    "dev": "node --watch src/index.js",
+    "migrate:dynamodb": "node scripts/migrate-sqlite-to-dynamodb.js",
+    "build:serverless": "sam build --template-file template.yaml",
+    "deploy:serverless": "sam deploy --guided --template-file template.yaml"
   },
   "engines": {
     "node": ">=22.5"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1179.0",
+    "@aws-sdk/client-secrets-manager": "^3.1179.0",
+    "@aws-sdk/lib-dynamodb": "^3.1179.0",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "firebase-admin": "^14.5.1",
     "helmet": "^8.0.0",
-    "jsonwebtoken": "^9.0.2"
+    "jsonwebtoken": "^9.0.2",
+    "serverless-http": "^4.0.0"
   }
 }

@@ -6,43 +6,78 @@ const helmet = require('helmet');
 const jwt = require('jsonwebtoken');
 const {getApps, initializeApp, cert, applicationDefault} = require('firebase-admin/app');
 const {getMessaging} = require('firebase-admin/messaging');
+const {SecretsManagerClient, GetSecretValueCommand} = require('@aws-sdk/client-secrets-manager');
+const serverless = require('serverless-http');
 require('dotenv').config({path: path.join(__dirname, '..', '.env')});
 
-const db = require('./db');
+const store = process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.DYNAMODB_TABLE_NAME
+  ? require('./store')
+  : require('./sqlite-store');
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
-const adminUsername = process.env.ADMIN_USERNAME;
-const adminPassword = process.env.ADMIN_PASSWORD;
-const jwtSecret = process.env.ADMIN_JWT_SECRET;
-if (!adminUsername || !adminPassword || !jwtSecret) throw new Error('Set ADMIN_USERNAME, ADMIN_PASSWORD, and ADMIN_JWT_SECRET in server/.env before starting the API.');
+const secretsClient = new SecretsManagerClient({region: process.env.AWS_REGION || 'ap-south-1'});
+let adminUsername;
+let adminPassword;
+let jwtSecret;
 let firebaseReady = false;
-try {
-  if (!getApps().length) {
-    const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
-    if (serviceAccountPath) {
-      const resolvedServiceAccountPath = path.isAbsolute(serviceAccountPath)
-        ? serviceAccountPath
-        : path.resolve(__dirname, '..', serviceAccountPath);
-      initializeApp({credential: cert(require(resolvedServiceAccountPath))});
-    } else if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
-      initializeApp({credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON))});
-    } else {
-      initializeApp({credential: applicationDefault()});
+let runtimeInitialization;
+
+async function secretValue(secretId) {
+  const result = await secretsClient.send(new GetSecretValueCommand({SecretId: secretId}));
+  return result.SecretString || Buffer.from(result.SecretBinary || '').toString('utf8');
+}
+
+async function initializeRuntime() {
+  if (!runtimeInitialization) runtimeInitialization = (async () => {
+    if (process.env.ADMIN_SECRET_ARN) {
+      const config = JSON.parse(await secretValue(process.env.ADMIN_SECRET_ARN));
+      process.env.ADMIN_USERNAME = config.ADMIN_USERNAME;
+      process.env.ADMIN_PASSWORD = config.ADMIN_PASSWORD;
+      process.env.ADMIN_JWT_SECRET = config.ADMIN_JWT_SECRET;
     }
-  }
-  firebaseReady = true;
-  console.log('Firebase Admin configured successfully.');
-} catch (error) { console.warn('Firebase Admin is not configured; FCM sends are disabled:', error.message); }
+    adminUsername = process.env.ADMIN_USERNAME;
+    adminPassword = process.env.ADMIN_PASSWORD;
+    jwtSecret = process.env.ADMIN_JWT_SECRET;
+    if (!adminUsername || !adminPassword || !jwtSecret) throw new Error('Admin credentials are not configured.');
+    if (process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.DYNAMODB_TABLE_NAME) store.table();
+
+    if (!getApps().length) {
+      if (process.env.FIREBASE_SECRET_ARN) {
+        initializeApp({credential: cert(JSON.parse(await secretValue(process.env.FIREBASE_SECRET_ARN)))});
+      } else if (process.env.FIREBASE_SERVICE_ACCOUNT_PATH) {
+        const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
+        const resolvedPath = path.isAbsolute(serviceAccountPath) ? serviceAccountPath : path.resolve(__dirname, '..', serviceAccountPath);
+        initializeApp({credential: cert(require(resolvedPath))});
+      } else if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+        initializeApp({credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON))});
+      } else if (process.env.AWS_LAMBDA_FUNCTION_NAME) {
+        initializeApp({credential: applicationDefault()});
+      } else {
+        throw new Error('Firebase Admin credentials are not configured.');
+      }
+    }
+    firebaseReady = true;
+    console.log('Firebase Admin configured successfully.');
+  })();
+  return runtimeInitialization;
+}
 
 app.use(helmet({contentSecurityPolicy: false}));
 const configuredOrigins = (process.env.CORS_ORIGIN || '*').split(',').map(value => value.trim());
 app.use(cors({origin: configuredOrigins.includes('*') ? true : configuredOrigins}));
 app.use(express.json({limit: '256kb'}));
 app.use(express.urlencoded({extended: false}));
+app.use((req, res, next) => {
+  initializeRuntime().then(() => next()).catch(error => {
+    console.error('Server initialization failed:', error.message);
+    res.status(503).json({error: 'Server configuration is incomplete. Check the Lambda secrets and DynamoDB table settings.'});
+  });
+});
 
 const isoNow = () => new Date().toISOString();
 const isValidDate = value => value instanceof Date && !Number.isNaN(value.getTime());
+const asyncRoute = handler => (req,res,next) => Promise.resolve(handler(req,res,next)).catch(next);
 
 function parseDate(value, fallback) {
   const parsed = value === undefined || value === null || value === '' ? fallback : new Date(value);
@@ -101,13 +136,12 @@ function rowToAlert(row) {
   };
 }
 
-function expireDueAlerts() {
-  const now = isoNow();
-  db.prepare('UPDATE alerts SET active = 0, updated_at = ? WHERE active = 1 AND expiry_date <= ?').run(now, now);
+async function expireDueAlerts() {
+  await store.expireAlerts(isoNow());
 }
 
-function getAlert(id) {
-  return db.prepare('SELECT * FROM alerts WHERE id = ?').get(id);
+async function getAlert(id) {
+  return store.getAlert(id);
 }
 
 function requireAdmin(req, res, next) {
@@ -132,21 +166,15 @@ function validExpoToken(token) {
 }
 
 async function sendExpoNotifications(alert) {
-  const rows = db.prepare('SELECT expo_push_token FROM device_tokens WHERE permission_granted = 1').all();
+  const rows = (await store.listExpoTokens()).filter(row => row.permission_granted);
   const freshRows = [];
-  const insertEvent = db.prepare(`
-    INSERT OR IGNORE INTO notification_events
-      (alert_id, alert_version, expo_push_token, status, created_at)
-    VALUES (?, ?, ?, 'queued', ?)
-  `);
 
   for (const row of rows) {
     if (!validExpoToken(row.expo_push_token)) {
-      db.prepare('DELETE FROM device_tokens WHERE expo_push_token = ?').run(row.expo_push_token);
+      await store.deleteExpoToken(row.expo_push_token);
       continue;
     }
-    const result = insertEvent.run(alert.id, alert.version, row.expo_push_token, isoNow());
-    if (result.changes) freshRows.push(row.expo_push_token);
+    if (await store.reserveExpoEvent(alert.id, alert.version, row.expo_push_token, isoNow())) freshRows.push(row.expo_push_token);
   }
 
   for (let offset = 0; offset < freshRows.length; offset += 100) {
@@ -168,24 +196,20 @@ async function sendExpoNotifications(alert) {
       });
       const payload = await response.json();
       const tickets = Array.isArray(payload.data) ? payload.data : [];
-      tokens.forEach((token, index) => {
+      await Promise.all(tokens.map(async (token, index) => {
         const ticket = tickets[index];
         const errorCode = ticket?.details?.error;
         if (errorCode === 'DeviceNotRegistered' || errorCode === 'InvalidCredentials') {
-          db.prepare('DELETE FROM device_tokens WHERE expo_push_token = ?').run(token);
+          await store.deleteExpoToken(token);
         }
-        db.prepare('UPDATE notification_events SET status = ?, sent_at = ? WHERE alert_id = ? AND alert_version = ? AND expo_push_token = ?')
-          .run(ticket?.status === 'ok' ? 'sent' : 'error', isoNow(), alert.id, alert.version, token);
-      });
+        await store.updateExpoEvent(alert.id, alert.version, token, ticket?.status === 'ok' ? 'sent' : 'error', isoNow());
+      }));
     } catch (error) {
       console.error('Expo push request failed:', error.message);
-      db.prepare(`UPDATE notification_events SET status = 'error', sent_at = ? WHERE alert_id = ? AND alert_version = ? AND expo_push_token IN (${tokens.map(() => '?').join(',')})`)
-        .run(isoNow(), alert.id, alert.version, ...tokens);
+      await Promise.all(tokens.map(token => store.updateExpoEvent(alert.id, alert.version, token, 'error', isoNow())));
     }
   }
 }
-
-setInterval(expireDueAlerts, 60_000).unref();
 
 app.get('/api', (_req, res) => res.json({
   ok: true,
@@ -201,36 +225,30 @@ app.get('/api', (_req, res) => res.json({
 
 app.get('/api/health', (_req, res) => res.json({ok: true, service: 'navkar-alerts'}));
 
-app.get('/api/alerts', (_req, res) => {
+app.get('/api/alerts', asyncRoute(async (_req, res) => {
   res.set('Cache-Control', 'no-store');
-  expireDueAlerts();
+  await expireDueAlerts();
   const now = isoNow();
-  const rows = db.prepare(`
-    SELECT * FROM alerts
-    WHERE active = 1 AND start_date <= ? AND expiry_date > ?
-    ORDER BY expiry_date ASC, id DESC
-  `).all(now, now);
+  const rows = (await store.listAlerts())
+    .filter(alert => alert.active && alert.start_date <= now && alert.expiry_date > now)
+    .sort((a, b) => a.expiry_date.localeCompare(b.expiry_date) || b.id - a.id);
   res.json({alerts: rows.map(rowToAlert), refreshedAt: now});
-});
+}));
 
-app.post('/api/push-tokens', (req, res) => {
+app.post('/api/push-tokens', asyncRoute(async (req, res) => {
   const token = String(req.body?.expoPushToken || '').trim();
   const permissionGranted = req.body?.permissionGranted === true;
   if (!token || !validExpoToken(token)) return res.status(400).json({error: 'A valid Expo push token is required.'});
   if (!permissionGranted) {
-    db.prepare('DELETE FROM device_tokens WHERE expo_push_token = ?').run(token);
+    await store.deleteExpoToken(token);
     return res.json({registered: false, reason: 'permission-not-granted'});
   }
   const now = isoNow();
-  db.prepare(`
-    INSERT INTO device_tokens (expo_push_token, platform, permission_granted, last_seen_at, created_at)
-    VALUES (?, ?, 1, ?, ?)
-    ON CONFLICT(expo_push_token) DO UPDATE SET platform = excluded.platform, permission_granted = 1, last_seen_at = excluded.last_seen_at
-  `).run(token, String(req.body?.platform || 'unknown'), now, now);
+  await store.saveExpoToken(token, {platform: String(req.body?.platform || 'unknown'), permission_granted: 1, last_seen_at: now, created_at: now});
   res.status(201).json({registered: true});
-});
+}));
 
-app.post('/api/customers/register', (req, res) => {
+app.post('/api/customers/register', asyncRoute(async (req, res) => {
   const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
   const fcmToken = String(req.body?.fcmToken || '').trim() || null;
   const deviceId = String(req.body?.deviceId || '').trim();
@@ -241,12 +259,9 @@ app.post('/api/customers/register', (req, res) => {
   const tokenStatus = permissionGranted ? 'active' : req.body?.permissionGranted === false ? 'permission_denied' : 'unavailable';
   const now = isoNow();
   const deviceInfo = JSON.stringify(req.body?.deviceInfo || {});
-  if (fcmToken) db.prepare('DELETE FROM customers WHERE fcm_token = ? AND device_id <> ?').run(fcmToken, deviceId);
-  db.prepare(`INSERT INTO customers(mobile,device_id,fcm_token,permission_granted,device_info,token_status,registered_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET mobile=excluded.mobile,fcm_token=COALESCE(excluded.fcm_token,customers.fcm_token),permission_granted=CASE WHEN excluded.fcm_token IS NOT NULL THEN 1 WHEN excluded.token_status='permission_denied' THEN 0 ELSE customers.permission_granted END,device_info=excluded.device_info,token_status=CASE WHEN excluded.fcm_token IS NOT NULL THEN 'active' WHEN excluded.token_status='permission_denied' THEN 'permission_denied' WHEN customers.fcm_token IS NOT NULL AND customers.permission_granted=1 THEN 'active' ELSE 'unavailable' END,updated_at=excluded.updated_at`)
-    .run(mobile,deviceId,fcmToken,permissionGranted ? 1 : 0,deviceInfo,tokenStatus,now,now);
-  res.status(201).json({registered:true,pushEnabled:permissionGranted,tokenStatus});
-});
+  const customer = await store.upsertCustomer({mobile,deviceId,fcmToken:permissionGranted?fcmToken:null,permissionGranted,deviceInfo,now,tokenStatus});
+  res.status(201).json({registered:true,pushEnabled:customer.token_status === 'active',tokenStatus:customer.token_status});
+}));
 
 app.post('/api/admin/login', (req, res) => {
   const username = String(req.body?.username || '');
@@ -258,21 +273,29 @@ app.post('/api/admin/login', (req, res) => {
   res.json({token, expiresIn: 43200});
 });
 
-app.get('/api/admin/customers', requireAdmin, (req, res) => {
+app.get('/api/admin/customers', requireAdmin, asyncRoute(async (req, res) => {
   let search = String(req.query.search || '').replace(/\D/g, '');
   if (search.length === 12 && search.startsWith('91')) search = search.slice(2);
   search = search.slice(0,10);
-  const customers = search
-    ? db.prepare("SELECT id,mobile,device_id,device_info,token_status,permission_granted,(fcm_token IS NOT NULL) AS has_fcm_token,registered_at,updated_at FROM customers WHERE mobile LIKE ? ORDER BY registered_at DESC").all(`%${search}%`)
-    : db.prepare("SELECT id,mobile,device_id,device_info,token_status,permission_granted,(fcm_token IS NOT NULL) AS has_fcm_token,registered_at,updated_at FROM customers ORDER BY registered_at DESC").all();
-  res.set('Cache-Control','no-store').json({customers: customers.map(row=>({...row,deviceInfo:JSON.parse(row.device_info||'{}')}))});
-});
+  const customers = (await store.listCustomers(search)).sort((a,b)=>b.registered_at.localeCompare(a.registered_at));
+  res.set('Cache-Control','no-store').json({customers: customers.map(row=>({
+    id:row.device_id,mobile:row.mobile,device_id:row.device_id,token_status:row.token_status,
+    permission_granted:row.permission_granted,has_fcm_token:Boolean(row.fcm_token),
+    registered_at:row.registered_at,updated_at:row.updated_at,
+    deviceInfo:JSON.parse(row.device_info||'{}'),
+  }))});
+}));
 
-app.get('/api/admin/notifications', requireAdmin, (_req,res)=>{
-  res.set('Cache-Control','no-store').json({notifications:db.prepare("SELECT id,title,body,deep_link AS deepLink,target_mobile AS targetMobile,status,CASE WHEN error LIKE 'dedupe:%' THEN NULL ELSE error END AS error,sent_at AS sentAt FROM customer_notifications ORDER BY id DESC LIMIT 200").all()});
-});
+app.get('/api/admin/notifications', requireAdmin, asyncRoute(async (_req,res)=>{
+  const rows=await store.listCustomerNotifications();
+  res.set('Cache-Control','no-store').json({notifications:rows.map(row=>({
+    id:row.id,title:row.title,body:row.body,deepLink:row.deep_link,targetMobile:row.target_mobile,
+    status:row.status,error:row.error?.includes('; dedupe:')?row.error.split('; dedupe:')[0]:row.error,
+    sentAt:row.sent_at,
+  }))});
+}));
 
-app.post('/api/admin/notifications', requireAdmin, async (req,res)=>{
+app.post('/api/admin/notifications', requireAdmin, asyncRoute(async (req,res)=>{
   const title=String(req.body?.title||'').trim(); const body=String(req.body?.body||'').trim();
   let targetMobile=req.body?.targetMobile ? String(req.body.targetMobile).replace(/\D/g,'') : null;
   if(targetMobile?.length===12 && targetMobile.startsWith('91')) targetMobile=targetMobile.slice(2);
@@ -281,10 +304,9 @@ app.post('/api/admin/notifications', requireAdmin, async (req,res)=>{
   if(targetMobile&&!/^[6-9]\d{9}$/.test(targetMobile)) return res.status(400).json({error:'Target mobile must be a valid 10-digit Indian number.'});
   if(deepLink&&!/^https:\/\/(api1\.vyaparapp\.in\/store\/|[\w.-]+\/)/i.test(deepLink)) return res.status(400).json({error:'Deep link must be a valid HTTPS URL.'});
   if(!firebaseReady) return res.status(503).json({error:'Firebase Admin is not configured on this backend.'});
-  const registeredCount=targetMobile
-    ? db.prepare('SELECT COUNT(*) AS count FROM customers WHERE mobile=?').get(targetMobile).count
-    : db.prepare('SELECT COUNT(*) AS count FROM customers').get().count;
-  const targets=targetMobile?db.prepare("SELECT device_id,fcm_token FROM customers WHERE mobile=? AND token_status='active' AND fcm_token IS NOT NULL").all(targetMobile):db.prepare("SELECT device_id,fcm_token FROM customers WHERE token_status='active' AND fcm_token IS NOT NULL").all();
+  const registered=await store.listCustomers(targetMobile || '');
+  const targets=await store.notificationTargets(targetMobile);
+  const registeredCount=registered.length;
   if(!targets.length) return res.status(409).json({error:targetMobile
     ? registeredCount
       ? 'This number is registered, but has no active FCM token. Open the app, allow notifications, and try again.'
@@ -295,49 +317,46 @@ app.post('/api/admin/notifications', requireAdmin, async (req,res)=>{
   const multicast=[];
   for(const device of targets){
     const dedupe=crypto.createHash('sha256').update(`${title}\n${body}\n${deepLink||''}\n${device.device_id}\n${Math.floor(Date.now()/60000)}`).digest('hex');
-    const exists=db.prepare('SELECT id FROM customer_notifications WHERE error=? LIMIT 1').get(`dedupe:${dedupe}`);
-    if(!exists) multicast.push({...device,dedupe});
+    if(await store.reserveCustomerNotification(dedupe,Math.floor(Date.now()/1000)+120)) multicast.push({...device,dedupe});
   }
   if(!multicast.length) return res.status(409).json({error:'An identical notification was already sent to this audience within the last minute.'});
   let ok=0,failed=0;
   for(const target of multicast){
+    const notificationBase={id:crypto.randomUUID(),title,body,deep_link:deepLink,target_mobile:targetMobile,device_id:target.device_id,fcm_token:target.fcm_token,sent_at:isoNow()};
     try {
       await getMessaging().send({token:target.fcm_token,notification:{title,body},data:deepLink?{deepLink}:{},android:{priority:'high'}});
-      db.prepare('INSERT INTO customer_notifications(title,body,deep_link,target_mobile,device_id,fcm_token,status,error,sent_at) VALUES(?,?,?,?,?,?,?,?,?)').run(title,body,deepLink,targetMobile,target.device_id,target.fcm_token,'sent',`dedupe:${target.dedupe}`,isoNow()); ok++;
+      await store.addCustomerNotification({...notificationBase,status:'sent',error:null}); ok++;
     } catch(error){
       const stale=['messaging/registration-token-not-registered','messaging/invalid-registration-token'].includes(error.code);
-      if(stale) db.prepare("UPDATE customers SET token_status='invalid',updated_at=? WHERE device_id=?").run(isoNow(),target.device_id);
-      db.prepare('INSERT INTO customer_notifications(title,body,deep_link,target_mobile,device_id,fcm_token,status,error,sent_at) VALUES(?,?,?,?,?,?,?,?,?)').run(title,body,deepLink,targetMobile,target.device_id,target.fcm_token,'failed',`${stale?'stale-token:':''}${error.message}; dedupe:${target.dedupe}`,isoNow()); failed++;
+      if(stale) await store.markCustomerTokenInvalid(target.device_id,isoNow());
+      await store.addCustomerNotification({...notificationBase,status:'failed',error:`${stale?'stale-token:':''}${error.message}`}); failed++;
     }
   }
   res.status(201).json({targeted:multicast.length,sent:ok,failed});
-});
+}));
 
-app.get('/api/admin/alerts', requireAdmin, (_req, res) => {
+app.get('/api/admin/alerts', requireAdmin, asyncRoute(async (_req, res) => {
   res.set('Cache-Control', 'no-store');
-  expireDueAlerts();
-  const rows = db.prepare('SELECT * FROM alerts ORDER BY created_at DESC, id DESC').all();
+  await expireDueAlerts();
+  const rows = (await store.listAlerts()).sort((a,b)=>b.created_at.localeCompare(a.created_at));
   res.json({alerts: rows.map(rowToAlert)});
-});
+}));
 
-app.post('/api/admin/alerts', requireAdmin, (req, res) => {
+app.post('/api/admin/alerts', requireAdmin, asyncRoute(async (req, res) => {
   try {
     const input = normalizeAlertInput(req.body);
     const now = isoNow();
-    const result = db.prepare(`
-      INSERT INTO alerts (product_name, image_url, duration_days, message, start_date, expiry_date, active, version, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-    `).run(input.productName, input.imageUrl, input.durationDays, input.message, input.startDate, input.expiryDate, input.active ? 1 : 0, now, now);
-    const created = getAlert(result.lastInsertRowid);
+    const created = {id:Date.now(),product_name:input.productName,image_url:input.imageUrl,duration_days:input.durationDays,message:input.message,start_date:input.startDate,expiry_date:input.expiryDate,active:input.active,version:1,created_at:now,updated_at:now};
+    await store.saveAlert(created);
     if (input.active) sendExpoNotifications(created).catch(error => console.error('Notification error:', error.message));
     res.status(201).json({alert: rowToAlert(created)});
   } catch (error) {
     res.status(400).json({error: error.message});
   }
-});
+}));
 
-app.put('/api/admin/alerts/:id', requireAdmin, (req, res) => {
-  const existing = getAlert(Number(req.params.id));
+app.put('/api/admin/alerts/:id', requireAdmin, asyncRoute(async (req, res) => {
+  const existing = await getAlert(req.params.id);
   if (!existing) return res.status(404).json({error: 'Alert not found.'});
   try {
     const input = normalizeAlertInput(req.body, existing);
@@ -348,22 +367,20 @@ app.put('/api/admin/alerts/:id', requireAdmin, (req, res) => {
     });
     const version = changed ? existing.version + 1 : existing.version;
     const now = isoNow();
-    db.prepare(`
-      UPDATE alerts SET product_name = ?, image_url = ?, duration_days = ?, message = ?, start_date = ?, expiry_date = ?, active = ?, version = ?, updated_at = ? WHERE id = ?
-    `).run(input.productName, input.imageUrl, input.durationDays, input.message, input.startDate, input.expiryDate, input.active ? 1 : 0, version, now, existing.id);
-    const updated = getAlert(existing.id);
+    const updated = {...existing,product_name:input.productName,image_url:input.imageUrl,duration_days:input.durationDays,message:input.message,start_date:input.startDate,expiry_date:input.expiryDate,active:input.active,version,updated_at:now};
+    await store.saveAlert(updated);
     if (input.active && changed) sendExpoNotifications(updated).catch(error => console.error('Notification error:', error.message));
     res.json({alert: rowToAlert(updated)});
   } catch (error) {
     res.status(400).json({error: error.message});
   }
-});
+}));
 
-app.delete('/api/admin/alerts/:id', requireAdmin, (req, res) => {
-  const result = db.prepare('DELETE FROM alerts WHERE id = ?').run(Number(req.params.id));
-  if (!result.changes) return res.status(404).json({error: 'Alert not found.'});
+app.delete('/api/admin/alerts/:id', requireAdmin, asyncRoute(async (req, res) => {
+  const result = await store.deleteAlert(req.params.id);
+  if (!result) return res.status(404).json({error: 'Alert not found.'});
   res.status(204).end();
-});
+}));
 
 app.use('/api', (_req, res) => res.status(404).json({error: 'API endpoint not found.'}));
 
@@ -371,8 +388,25 @@ app.use('/admin', express.static(path.join(__dirname, '..', 'public', 'admin'), 
   setHeaders: response => response.set('Cache-Control', 'no-store'),
 }));
 app.get('/', (_req, res) => res.redirect('/admin/'));
-
-app.listen(port, () => {
-  console.log(`Navkar alert server listening on http://localhost:${port}`);
-  console.log(`Admin dashboard: http://localhost:${port}/admin/`);
+app.use((error, _req, res, _next) => {
+  console.error('API request failed:', error.message);
+  if (!res.headersSent) res.status(500).json({error: 'Internal server error.'});
 });
+
+const lambdaApp = serverless(app);
+module.exports.handler = async (event, context) => {
+  await initializeRuntime();
+  return lambdaApp(event, context);
+};
+
+if (require.main === module) {
+  initializeRuntime().then(() => {
+    app.listen(port, () => {
+      console.log(`Navkar alert server listening on http://localhost:${port}`);
+      console.log(`Admin dashboard: http://localhost:${port}/admin/`);
+    });
+  }).catch(error => {
+    console.error('Server startup failed:', error.message);
+    process.exitCode = 1;
+  });
+}

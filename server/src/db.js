@@ -77,6 +77,11 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_customer_notifications_sent_at ON customer_notifications(sent_at DESC);
+
+  CREATE TABLE IF NOT EXISTS notification_dedupes (
+    dedupe_key TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+  );
 `);
 
 // Older builds required an FCM token before a customer could be stored. Rebuild
