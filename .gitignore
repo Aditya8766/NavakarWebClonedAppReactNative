@@ -28,6 +28,7 @@ build/
 .idea
 .gradle
 local.properties
+/android/.kotlin/
 *.iml
 *.hprof
 .cxx/
@@ -40,6 +41,11 @@ node_modules/
 npm-debug.log
 yarn-error.log
 server/.env
+server/firebase-service-account.json
+backend/secrets/
+android/app/google-services.json
+google-services.json
+GoogleService-Info.plist
 server/data/*.sqlite
 server/data/*.sqlite-*
 

@@ -22,19 +22,23 @@
         <form id="alertForm"><input id="alertId" type="hidden"><div class="grid"><div><label>Product name<input id="productName" required maxlength="120"></label></div><div><label>Optional image URL<input id="imageUrl" type="url" maxlength="500" placeholder="https://…"></label></div><div><label>Remaining stock duration (days)<input id="durationDays" type="number" min="0" max="3650" value="2" required></label></div><div><label>Start date<input id="startDate" type="datetime-local" required></label></div><div><label>Expiry date<input id="expiryDate" type="datetime-local" required></label></div><div><label>Custom message<input id="message" maxlength="240" placeholder="Optional message"></label></div></div><label><input id="active" type="checkbox" checked style="width:auto;margin-right:8px">Publish / active</label><div class="preview-label">Customer banner preview</div><div id="preview" class="preview"><strong>Product name</strong><span>Only 2 days left</span><small>Optional message</small></div><p id="formError" class="error"></p><div class="actions"><button type="submit">Save alert</button><button type="button" id="cancelEdit" class="secondary hidden">Cancel edit</button></div></form>
       </section>
       <div class="toolbar"><h2>Alerts</h2><button id="refreshButton" class="secondary">Refresh</button></div><section id="alertList" class="alert-list"></section>
+      <section class="card" style="margin-top:24px"><h2>Customer notifications</h2><div class="grid"><label>Title<input id="pushTitle" maxlength="120"></label><label>Send to mobile (blank = everyone)<input id="pushMobile" inputmode="numeric" maxlength="14" placeholder="10-digit number or +91 number"></label></div><label>Message<textarea id="pushBody" maxlength="1000"></textarea></label><label>Optional store/deep link<input id="pushLink" type="url" placeholder="https://api1.vyaparapp.in/store/..."></label><div class="actions"><button id="sendPush">Send push notification</button><span id="pushResult" class="muted"></span></div><h3>Registered customers</h3><div class="actions"><input id="customerSearch" inputmode="numeric" maxlength="14" placeholder="Search by mobile number"><button type="button" id="refreshCustomers" class="secondary">Refresh customers</button></div><p class="muted">Customers appear here after the app contacts this backend. Push delivery requires notification permission and an active FCM token.</p><section id="customerList" class="alert-list" style="margin-top:10px"></section><h3>Notification history</h3><section id="notificationHistory" class="alert-list"></section></section>
     </section>
   </main>
   <script>
     const $ = id => document.getElementById(id);
     let token = localStorage.getItem('navkar_admin_token') || '';
     let currentAlerts = [];
+    let customerSearchTimer;
+    let customerRequestSequence = 0;
     const api = async (path, options = {}) => { const headers = {'content-type':'application/json', ...(options.headers || {})}; if(token) headers.authorization = 'Bearer ' + token; const response = await fetch('/api' + path, {...options, headers, cache:'no-store'}); if(response.status === 401){logout(); throw new Error('Session expired.');} if(response.status === 204) return null; const body = await response.json().catch(() => ({})); if(!response.ok) throw new Error(body.error || 'Request failed.'); return body; };
     const localValue = date => { const d = new Date(date); const pad = n => String(n).padStart(2,'0'); return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`; };
     const defaultDates = () => { const now = new Date(); const end = new Date(now.getTime() + 2*86400000); $('startDate').value = localValue(now); $('expiryDate').value = localValue(end); };
-    function showDashboard(){ $('loginView').classList.add('hidden'); $('dashboardView').classList.remove('hidden'); defaultDates(); loadAlerts(); }
+    function showDashboard(){ $('loginView').classList.add('hidden'); $('dashboardView').classList.remove('hidden'); defaultDates(); loadAlerts(); loadCustomers(); loadNotificationHistory(); }
     function logout(){ token=''; localStorage.removeItem('navkar_admin_token'); $('dashboardView').classList.add('hidden'); $('loginView').classList.remove('hidden'); }
     $('loginForm').addEventListener('submit', async event => { event.preventDefault(); $('loginError').textContent=''; try { const result = await fetch('/api/admin/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:$('username').value,password:$('password').value})}); const body=await result.json(); if(!result.ok) throw new Error(body.error||'Invalid login'); token=body.token; localStorage.setItem('navkar_admin_token',token); showDashboard(); } catch(error){ $('loginError').textContent=error.message; } });
     $('logoutButton').onclick=logout; $('refreshButton').onclick=loadAlerts; $('cancelEdit').onclick=resetForm;
+    $('sendPush').onclick=sendNotification; $('refreshCustomers').onclick=loadCustomers; $('customerSearch').addEventListener('input',()=>{customerRequestSequence++;clearTimeout(customerSearchTimer);customerSearchTimer=setTimeout(loadCustomers,350);});
     ['productName','durationDays','message'].forEach(id => $(id).addEventListener('input', updatePreview));
     function updatePreview(){ $('preview').innerHTML = `<strong>${escapeHtml($('productName').value || 'Product name')}</strong><span>${$('durationDays').value === '0' ? 'Low stock now' : 'Only ' + escapeHtml($('durationDays').value || '2') + ' days left'}</span><small>${escapeHtml($('message').value || 'Optional message')}</small>`; }
     function escapeHtml(value){ return String(value).replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char])); }
@@ -46,6 +50,30 @@
     async function deleteAlert(id){ if(!confirm('Delete this alert permanently?'))return; try { await api('/admin/alerts/'+id,{method:'DELETE'}); await loadAlerts(); } catch(error){ if(error.message === 'Alert not found.'){ await loadAlerts(); } else { window.alert(error.message); } } }
     function resetForm(){ $('alertId').value=''; $('formHeading').textContent='Publish alert'; $('alertForm').reset(); $('durationDays').value=2; $('active').checked=true; $('cancelEdit').classList.add('hidden'); $('formError').textContent=''; defaultDates(); updatePreview(); }
     updatePreview(); if(token) showDashboard();
+    async function loadCustomers(){
+      const sequence=++customerRequestSequence;
+      const rawSearch=$('customerSearch').value.trim();
+      if(rawSearch && rawSearch.replace(/\D/g,'').length<2){$('customerList').innerHTML='<p class="muted">Enter at least 2 digits to search.</p>';return;}
+      $('customerList').innerHTML='<p class="muted">Loading customers…</p>';
+      try{
+        const result=await api('/admin/customers?search='+encodeURIComponent(rawSearch));
+        if(sequence!==customerRequestSequence)return;
+        $('customerList').innerHTML=result.customers.map(c=>`<article class="card"><strong>+91 ${escapeHtml(c.mobile)}</strong> · ${escapeHtml(c.token_status)}<br><small>${c.has_fcm_token?'FCM token saved':'No FCM token'} · ${new Date(c.registered_at).toLocaleString()}</small></article>`).join('')||'<p class="muted">No registered customers.</p>';
+      }catch(error){if(sequence===customerRequestSequence)$('customerList').textContent=error.message;}
+    }
+    async function loadNotificationHistory(){
+      try{const history=await api('/admin/notifications');$('notificationHistory').innerHTML=history.notifications.map(n=>`<article class="card"><strong>${escapeHtml(n.title)}</strong> · ${escapeHtml(n.status)}<br>${escapeHtml(n.body)}<small> · ${new Date(n.sentAt).toLocaleString()}</small>${n.error?`<p class="error">${escapeHtml(n.error)}</p>`:''}</article>`).join('')||'<p class="muted">No notifications sent.</p>';}
+      catch(error){$('notificationHistory').textContent=error.message;}
+    }
+    async function sendNotification(){
+      $('sendPush').disabled=true;$('pushResult').textContent='Sending…';
+      try{
+        const result=await api('/admin/notifications',{method:'POST',body:JSON.stringify({title:$('pushTitle').value,body:$('pushBody').value,targetMobile:$('pushMobile').value,deepLink:$('pushLink').value})});
+        $('pushResult').textContent=`Sent ${result.sent} of ${result.targeted}; failed ${result.failed}.`;
+        await loadNotificationHistory();
+      }catch(error){$('pushResult').textContent=error.message;}
+      finally{$('sendPush').disabled=false;}
+    }
   </script>
 </body>
 </html>

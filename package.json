@@ -9,9 +9,13 @@
     "start": "react-native start",
     "test": "jest",
     "backend": "npm --prefix server start",
-    "backend:dev": "npm --prefix server run dev"
+    "backend:dev": "npm --prefix server run dev",
+    "eas-build-post-install": "node scripts/copy-google-services.js"
   },
   "dependencies": {
+    "@react-native-async-storage/async-storage": "^2.2.0",
+    "@react-native-firebase/app": "21.14.0",
+    "@react-native-firebase/messaging": "21.14.0",
     "expo": "~52.0.0",
     "expo-asset": "~11.0.5",
     "expo-constants": "~17.0.0",

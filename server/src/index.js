@@ -4,15 +4,36 @@ const express = require('express');
 const cors = require('cors');
 const helmet = require('helmet');
 const jwt = require('jsonwebtoken');
+const {getApps, initializeApp, cert, applicationDefault} = require('firebase-admin/app');
+const {getMessaging} = require('firebase-admin/messaging');
 require('dotenv').config({path: path.join(__dirname, '..', '.env')});
 
 const db = require('./db');
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
-const adminUsername = process.env.ADMIN_USERNAME || 'admin';
-const adminPassword = process.env.ADMIN_PASSWORD || 'change-me-now';
-const jwtSecret = process.env.ADMIN_JWT_SECRET || 'change-this-development-secret';
+const adminUsername = process.env.ADMIN_USERNAME;
+const adminPassword = process.env.ADMIN_PASSWORD;
+const jwtSecret = process.env.ADMIN_JWT_SECRET;
+if (!adminUsername || !adminPassword || !jwtSecret) throw new Error('Set ADMIN_USERNAME, ADMIN_PASSWORD, and ADMIN_JWT_SECRET in server/.env before starting the API.');
+let firebaseReady = false;
+try {
+  if (!getApps().length) {
+    const serviceAccountPath = process.env.FIREBASE_SERVICE_ACCOUNT_PATH;
+    if (serviceAccountPath) {
+      const resolvedServiceAccountPath = path.isAbsolute(serviceAccountPath)
+        ? serviceAccountPath
+        : path.resolve(__dirname, '..', serviceAccountPath);
+      initializeApp({credential: cert(require(resolvedServiceAccountPath))});
+    } else if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      initializeApp({credential: cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON))});
+    } else {
+      initializeApp({credential: applicationDefault()});
+    }
+  }
+  firebaseReady = true;
+  console.log('Firebase Admin configured successfully.');
+} catch (error) { console.warn('Firebase Admin is not configured; FCM sends are disabled:', error.message); }
 
 app.use(helmet({contentSecurityPolicy: false}));
 const configuredOrigins = (process.env.CORS_ORIGIN || '*').split(',').map(value => value.trim());
@@ -209,6 +230,24 @@ app.post('/api/push-tokens', (req, res) => {
   res.status(201).json({registered: true});
 });
 
+app.post('/api/customers/register', (req, res) => {
+  const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
+  const fcmToken = String(req.body?.fcmToken || '').trim() || null;
+  const deviceId = String(req.body?.deviceId || '').trim();
+  if (!/^[6-9]\d{9}$/.test(mobile)) return res.status(400).json({error: 'Enter a valid 10-digit Indian mobile number.'});
+  if (fcmToken && fcmToken.length > 4096) return res.status(400).json({error: 'Invalid FCM token.'});
+  if (!deviceId || deviceId.length > 200) return res.status(400).json({error: 'A valid device ID is required.'});
+  const permissionGranted = req.body?.permissionGranted === true && Boolean(fcmToken);
+  const tokenStatus = permissionGranted ? 'active' : req.body?.permissionGranted === false ? 'permission_denied' : 'unavailable';
+  const now = isoNow();
+  const deviceInfo = JSON.stringify(req.body?.deviceInfo || {});
+  if (fcmToken) db.prepare('DELETE FROM customers WHERE fcm_token = ? AND device_id <> ?').run(fcmToken, deviceId);
+  db.prepare(`INSERT INTO customers(mobile,device_id,fcm_token,permission_granted,device_info,token_status,registered_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(device_id) DO UPDATE SET mobile=excluded.mobile,fcm_token=COALESCE(excluded.fcm_token,customers.fcm_token),permission_granted=CASE WHEN excluded.fcm_token IS NOT NULL THEN 1 WHEN excluded.token_status='permission_denied' THEN 0 ELSE customers.permission_granted END,device_info=excluded.device_info,token_status=CASE WHEN excluded.fcm_token IS NOT NULL THEN 'active' WHEN excluded.token_status='permission_denied' THEN 'permission_denied' WHEN customers.fcm_token IS NOT NULL AND customers.permission_granted=1 THEN 'active' ELSE 'unavailable' END,updated_at=excluded.updated_at`)
+    .run(mobile,deviceId,fcmToken,permissionGranted ? 1 : 0,deviceInfo,tokenStatus,now,now);
+  res.status(201).json({registered:true,pushEnabled:permissionGranted,tokenStatus});
+});
+
 app.post('/api/admin/login', (req, res) => {
   const username = String(req.body?.username || '');
   const password = String(req.body?.password || '');
@@ -217,6 +256,61 @@ app.post('/api/admin/login', (req, res) => {
   }
   const token = jwt.sign({sub: adminUsername, role: 'admin'}, jwtSecret, {expiresIn: '12h'});
   res.json({token, expiresIn: 43200});
+});
+
+app.get('/api/admin/customers', requireAdmin, (req, res) => {
+  let search = String(req.query.search || '').replace(/\D/g, '');
+  if (search.length === 12 && search.startsWith('91')) search = search.slice(2);
+  search = search.slice(0,10);
+  const customers = search
+    ? db.prepare("SELECT id,mobile,device_id,device_info,token_status,permission_granted,(fcm_token IS NOT NULL) AS has_fcm_token,registered_at,updated_at FROM customers WHERE mobile LIKE ? ORDER BY registered_at DESC").all(`%${search}%`)
+    : db.prepare("SELECT id,mobile,device_id,device_info,token_status,permission_granted,(fcm_token IS NOT NULL) AS has_fcm_token,registered_at,updated_at FROM customers ORDER BY registered_at DESC").all();
+  res.set('Cache-Control','no-store').json({customers: customers.map(row=>({...row,deviceInfo:JSON.parse(row.device_info||'{}')}))});
+});
+
+app.get('/api/admin/notifications', requireAdmin, (_req,res)=>{
+  res.set('Cache-Control','no-store').json({notifications:db.prepare("SELECT id,title,body,deep_link AS deepLink,target_mobile AS targetMobile,status,CASE WHEN error LIKE 'dedupe:%' THEN NULL ELSE error END AS error,sent_at AS sentAt FROM customer_notifications ORDER BY id DESC LIMIT 200").all()});
+});
+
+app.post('/api/admin/notifications', requireAdmin, async (req,res)=>{
+  const title=String(req.body?.title||'').trim(); const body=String(req.body?.body||'').trim();
+  let targetMobile=req.body?.targetMobile ? String(req.body.targetMobile).replace(/\D/g,'') : null;
+  if(targetMobile?.length===12 && targetMobile.startsWith('91')) targetMobile=targetMobile.slice(2);
+  const deepLink=String(req.body?.deepLink||'').trim()||null;
+  if(!title||title.length>120||!body||body.length>1000) return res.status(400).json({error:'Title (1–120) and message (1–1000) are required.'});
+  if(targetMobile&&!/^[6-9]\d{9}$/.test(targetMobile)) return res.status(400).json({error:'Target mobile must be a valid 10-digit Indian number.'});
+  if(deepLink&&!/^https:\/\/(api1\.vyaparapp\.in\/store\/|[\w.-]+\/)/i.test(deepLink)) return res.status(400).json({error:'Deep link must be a valid HTTPS URL.'});
+  if(!firebaseReady) return res.status(503).json({error:'Firebase Admin is not configured on this backend.'});
+  const registeredCount=targetMobile
+    ? db.prepare('SELECT COUNT(*) AS count FROM customers WHERE mobile=?').get(targetMobile).count
+    : db.prepare('SELECT COUNT(*) AS count FROM customers').get().count;
+  const targets=targetMobile?db.prepare("SELECT device_id,fcm_token FROM customers WHERE mobile=? AND token_status='active' AND fcm_token IS NOT NULL").all(targetMobile):db.prepare("SELECT device_id,fcm_token FROM customers WHERE token_status='active' AND fcm_token IS NOT NULL").all();
+  if(!targets.length) return res.status(409).json({error:targetMobile
+    ? registeredCount
+      ? 'This number is registered, but has no active FCM token. Open the app, allow notifications, and try again.'
+      : 'This number is not registered yet. Open the app on that phone and submit the number first.'
+    : registeredCount
+      ? 'No registered customers currently have an active FCM token. Open the app and allow notifications first.'
+      : 'No customers are registered yet. Open the app and submit a mobile number first.',registered:registeredCount,eligible:0});
+  const multicast=[];
+  for(const device of targets){
+    const dedupe=crypto.createHash('sha256').update(`${title}\n${body}\n${deepLink||''}\n${device.device_id}\n${Math.floor(Date.now()/60000)}`).digest('hex');
+    const exists=db.prepare('SELECT id FROM customer_notifications WHERE error=? LIMIT 1').get(`dedupe:${dedupe}`);
+    if(!exists) multicast.push({...device,dedupe});
+  }
+  if(!multicast.length) return res.status(409).json({error:'An identical notification was already sent to this audience within the last minute.'});
+  let ok=0,failed=0;
+  for(const target of multicast){
+    try {
+      await getMessaging().send({token:target.fcm_token,notification:{title,body},data:deepLink?{deepLink}:{},android:{priority:'high'}});
+      db.prepare('INSERT INTO customer_notifications(title,body,deep_link,target_mobile,device_id,fcm_token,status,error,sent_at) VALUES(?,?,?,?,?,?,?,?,?)').run(title,body,deepLink,targetMobile,target.device_id,target.fcm_token,'sent',`dedupe:${target.dedupe}`,isoNow()); ok++;
+    } catch(error){
+      const stale=['messaging/registration-token-not-registered','messaging/invalid-registration-token'].includes(error.code);
+      if(stale) db.prepare("UPDATE customers SET token_status='invalid',updated_at=? WHERE device_id=?").run(isoNow(),target.device_id);
+      db.prepare('INSERT INTO customer_notifications(title,body,deep_link,target_mobile,device_id,fcm_token,status,error,sent_at) VALUES(?,?,?,?,?,?,?,?,?)').run(title,body,deepLink,targetMobile,target.device_id,target.fcm_token,'failed',`${stale?'stale-token:':''}${error.message}; dedupe:${target.dedupe}`,isoNow()); failed++;
+    }
+  }
+  res.status(201).json({targeted:multicast.length,sent:ok,failed});
 });
 
 app.get('/api/admin/alerts', requireAdmin, (_req, res) => {

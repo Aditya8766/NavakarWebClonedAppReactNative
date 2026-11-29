@@ -1,4 +1,4 @@
-# Navkar Agencies Low-Stock Alerts
+# Navkar Agencies App Setup
 
 The existing Vyapar WebView and Android deep link are unchanged. The new alert layer is optional: when the backend is unavailable, the store still opens normally and no banner is shown.
 
@@ -40,25 +40,24 @@ For an Android emulator, use `http://10.0.2.2:4000/api` instead. The local test 
 
 Allow Node through the Windows firewall. For production, deploy `server/` behind HTTPS and set the value to `https://your-domain.example/api` before building.
 
-## 3. Expo Push Notifications
+## 3. Firebase FCM registration and notification delivery
 
-The app requests Android notification permission, creates the `low-stock-alerts` channel, obtains an Expo Push Token, and posts it to `POST /api/push-tokens`. The backend sends Expo notifications only to tokens that registered after permission was granted and removes tokens reported by Expo as unregistered.
+The Firebase Android app must use package ID `com.navkaragenciesapp` and project ID `navkar-agencies-5f8f3`. The supplied `google-services.json` is installed locally at the project root and `android/app/google-services.json`; both paths are ignored by Git. The EAS build hook checks these IDs before copying the file into the Android app.
 
-To enable real Expo tokens, associate the app with an Expo project and configure Android FCM credentials:
+The backend service account is separate from `google-services.json`. Keep the private JSON at `backend/secrets/navkar-agencies-5f8f3-firebase-adminsdk-fbsvc-9f02c3221d.json`; `server/.env` points to it with `FIREBASE_SERVICE_ACCOUNT_PATH`. The `.gitignore` excludes this directory and `.env`. On deployment, store the service account in the host's secret manager and set `FIREBASE_SERVICE_ACCOUNT_PATH` or `FIREBASE_SERVICE_ACCOUNT_JSON` there. Never put the service account in Expo or the app.
+
+The first launch asks for an Indian mobile number and notification permission. The app saves the number locally and sends the number, FCM token, device ID and device details to `POST /api/customers/register`. Admin customer search and notification controls are at `http://localhost:4000/admin/`.
+
+The app is a bare Expo/React Native project using React Native Firebase 21.14.0, which matches this project's React Native 0.76.9 base. For cloud builds, add `GOOGLE_SERVICES_JSON` to the EAS project's **preview** environment as a **Secret file** and upload the supplied `google-services.json`. `app.config.js` reads its path and the EAS post-install hook copies it to the Android module. The EAS project ID is already configured. Then run:
 
 ```powershell
 npx eas-cli@latest login
-npx eas-cli@latest init
-npx eas-cli@latest credentials -p android
+npx eas-cli@latest build --platform android --profile preview
 ```
 
-Use the resulting Expo project ID in `app.json`:
+The preview profile produces an installable APK. The signed-in Expo account must have access to project `1b0490f6-d6f4-40ea-a15b-9b96583439e7`; otherwise sign in as the project owner or have them grant access. For local Android builds, keep the supplied file at `android/app/google-services.json` and build with Gradle as below.
 
-```json
-"eas": { "projectId": "YOUR_EXPO_PROJECT_ID" }
-```
-
-Then rebuild the APK. A project ID and Android push credentials are required for Expo's service to deliver notifications; the alert banner itself does not depend on push credentials.
+The notification dashboard can target all registered numbers or one 10-digit number, keeps send history/status, rejects invalid mobile numbers, and marks/removes stale FCM registrations when Firebase reports them invalid. Notifications with a store URL include that URL as tap data.
 
 ## 4. Build the APK
 
@@ -88,3 +87,10 @@ Install over an existing test build:
 ```powershell
 adb install -r .\android\app\build\outputs\apk\release\app-release.apk
 ```
+
+## 5. Test the end-to-end notification flow
+
+1. Start the backend and dashboard, then install the APK on an Android phone. The phone and computer must be on the same Wi-Fi for the current `http://192.168.1.4:4000/api` test URL. Allow notifications when prompted and submit a 10-digit number.
+2. In the admin dashboard, search for that number and confirm its device token is active. Send a test notification to that number, first with no link, then with the store URL as the optional link.
+3. Confirm the notification appears while the app is backgrounded, tap it, and confirm the app opens the store. Open the app again and confirm its registration is remembered. Use the app's change-number option to test a second number.
+4. If the phone cannot reach the backend, replace `192.168.1.4` in `app.json` with the computer's current LAN IPv4 address, rebuild and reinstall. For an Android emulator use `10.0.2.2`. Allow Node.js through Windows Firewall. The backend must have valid Firebase Admin credentials and internet access for delivery.

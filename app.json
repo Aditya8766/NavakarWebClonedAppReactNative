@@ -7,13 +7,14 @@
     "version": "1.0.0",
     "orientation": "portrait",
     "android": {
-      "package": "com.navkaragenciesapp"
+      "package": "com.navkaragenciesapp",
+      "googleServicesFile": "./google-services.json"
     },
-    "plugins": ["expo-notifications"],
+    "plugins": ["expo-notifications", "@react-native-firebase/app", "@react-native-firebase/messaging"],
     "extra": {
       "alertApiBaseUrl": "http://192.168.1.4:4000/api",
       "eas": {
-        "projectId": ""
+        "projectId": "1b0490f6-d6f4-40ea-a15b-9b96583439e7"
       }
     }
   }
