@@ -55,6 +55,12 @@ async function upsertCustomer({mobile,deviceId,fcmToken,permissionGranted,device
   return db.prepare('SELECT * FROM customers WHERE device_id=?').get(deviceId);
 }
 
+async function logoutCustomer(deviceId, now) {
+  db.prepare("UPDATE customers SET fcm_token=NULL,permission_granted=0,token_status='logged_out',updated_at=? WHERE device_id=?")
+    .run(now, deviceId);
+  return db.prepare('SELECT * FROM customers WHERE device_id=?').get(deviceId) || null;
+}
+
 async function listCustomers(search = '') {
   let digits = String(search).replace(/\D/g,'');
   if (digits.length===12 && digits.startsWith('91')) digits=digits.slice(2);
@@ -89,6 +95,6 @@ async function markCustomerTokenInvalid(deviceId, now) {
 
 module.exports = {
   getAlert,listAlerts,saveAlert,deleteAlert,expireAlerts,listExpoTokens,saveExpoToken,deleteExpoToken,
-  reserveExpoEvent,updateExpoEvent,upsertCustomer,listCustomers,notificationTargets,
+  reserveExpoEvent,updateExpoEvent,upsertCustomer,logoutCustomer,listCustomers,notificationTargets,
   reserveCustomerNotification,addCustomerNotification,listCustomerNotifications,markCustomerTokenInvalid,
 };

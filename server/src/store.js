@@ -135,6 +135,17 @@ async function saveCustomer(customer) {
   await put(customer);
 }
 
+async function logoutCustomer(deviceId, now) {
+  const existing = await getCustomer(deviceId);
+  if (!existing) return null;
+  const customer = {...existing, permission_granted: 0, token_status: 'logged_out', updated_at: now};
+  delete customer.fcm_token;
+  delete customer.gsi2pk;
+  delete customer.gsi2sk;
+  await saveCustomer(customer);
+  return customer;
+}
+
 async function upsertCustomer({mobile, deviceId, fcmToken, permissionGranted, deviceInfo, now, tokenStatus}) {
   if (fcmToken) {
     const duplicates = await findCustomerByToken(fcmToken);
@@ -229,6 +240,7 @@ module.exports = {
   updateExpoEvent,
   upsertCustomer,
   saveCustomer,
+  logoutCustomer,
   listCustomers,
   notificationTargets,
   reserveCustomerNotification,

@@ -20,6 +20,10 @@ The AWS API keeps these routes:
 
 - `GET /api/health`
 - `GET /api/alerts`
-- `POST /api/customers/register`
+- `POST /api/customers/verify-access` — validates the shopkeeper password and issues a device-bound customer JWT.
+- `POST /api/customers/register` — requires the device JWT; records mobile and optional FCM registration.
+- `POST /api/customers/logout` — requires the device JWT; disables that device's FCM token.
 - `/api/admin/*` for authenticated admin operations
 - `/admin/` for the web dashboard
+
+Set `CUSTOMER_SUPER_PASSWORD` in local `server/.env` or the `navkar/admin-config` Secrets Manager JSON. The passcode must stay in backend configuration, never the app bundle. If you created the AWS secret before this customer gate was added, update that secret to include `CUSTOMER_SUPER_PASSWORD` before deploying the new Lambda code.

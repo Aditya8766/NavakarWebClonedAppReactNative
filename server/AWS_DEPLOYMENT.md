@@ -4,9 +4,9 @@ The AWS deployment uses Lambda + API Gateway HTTP API + a single DynamoDB table 
 
 ## 1. Set up secure AWS access
 
-Do not create or share root-user access keys. Sign in as root only for account setup, secure the root account with MFA, then create an administrator in IAM Identity Center (or an equivalent IAM role) for deployment. AWS recommends temporary credentials and avoiding routine root-user access: [AWS root-user best practices](https://docs.aws.amazon.com/IAM/latest/UserGuide/root-user-best-practices.html).
+Use an AWS CLI identity with permissions to deploy the SAM stack. IAM Identity Center temporary credentials are recommended; IAM Identity Center is not required if you already have an authorized CLI profile. Avoid root-user access keys and routine root use: [AWS root-user best practices](https://docs.aws.amazon.com/IAM/latest/UserGuide/root-user-best-practices.html).
 
-Install AWS CLI v2 and AWS SAM CLI on the deployment computer. Configure an IAM Identity Center profile using the values shown in your AWS access portal:
+Install AWS CLI v2 and AWS SAM CLI on the deployment computer. If using IAM Identity Center, configure a profile with the values shown in the AWS access portal:
 
 ```powershell
 aws configure sso --profile navkar-admin
@@ -22,13 +22,14 @@ The selected IAM Identity Center permission set must allow SAM/CloudFormation to
 
 In **AWS Secrets Manager**, select region **Asia Pacific (Mumbai) `ap-south-1`**.
 
-Create `navkar/admin-config` with a JSON secret value. Generate your own strong admin password and a separate random JWT signing key locally; do not send either to this chat:
+Create `navkar/admin-config` with a JSON secret value. Choose a strong admin password, a separate random JWT signing key, and set `CUSTOMER_SUPER_PASSWORD` to the shopkeeper-shared password. The customer passcode is backend-only; never put it in the app or source control. If the secret already exists, add this field and save a new secret version before deployment:
 
 ```json
 {
   "ADMIN_USERNAME": "your-admin-name",
   "ADMIN_PASSWORD": "your-long-unique-admin-password",
-  "ADMIN_JWT_SECRET": "a-separate-random-secret-at-least-64-characters"
+  "ADMIN_JWT_SECRET": "a-separate-random-secret-at-least-64-characters",
+  "CUSTOMER_SUPER_PASSWORD": "the-shopkeeper-selected-shared-password"
 }
 ```
 
@@ -44,7 +45,7 @@ From the `server` directory:
 cd "C:\Link App ReactNative\server"
 npm.cmd install
 sam build --template-file template.yaml
-sam deploy --guided --template-file template.yaml
+sam deploy --guided --template-file template.yaml --region ap-south-1
 ```
 
 For the guided prompts, use:
@@ -56,7 +57,7 @@ For the guided prompts, use:
 - `CorsOrigin`: `*` for the first deployment; narrow this after adding a custom admin domain
 - Allow SAM to create its deployment bucket and IAM role: yes
 
-The stack outputs `ApiBaseUrl`, `AdminDashboardUrl`, and `DynamoDBTableName`. Its Lambda role can read only the two supplied secrets and read/write the table it creates.
+The stack outputs `ApiBaseUrl`, `AdminDashboardUrl`, and `DynamoDBTableName`. Its Lambda role can read only the two supplied secrets and read/write the table it creates. The mobile app needs a new APK build after you point `EXPO_PUBLIC_ALERT_API_URL` at this API.
 
 ## 4. Copy existing SQLite data once
 

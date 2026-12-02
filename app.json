@@ -10,7 +10,7 @@
       "package": "com.navkaragenciesapp",
       "googleServicesFile": "./google-services.json"
     },
-    "plugins": ["expo-notifications", "@react-native-firebase/app", "@react-native-firebase/messaging"],
+    "plugins": ["expo-notifications", "expo-secure-store", "@react-native-firebase/app", "@react-native-firebase/messaging"],
     "extra": {
       "alertApiBaseUrl": "http://192.168.1.4:4000/api",
       "eas": {

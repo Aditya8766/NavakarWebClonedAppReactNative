@@ -20,6 +20,7 @@ const secretsClient = new SecretsManagerClient({region: process.env.AWS_REGION |
 let adminUsername;
 let adminPassword;
 let jwtSecret;
+let customerSuperPassword;
 let firebaseReady = false;
 let runtimeInitialization;
 
@@ -35,10 +36,12 @@ async function initializeRuntime() {
       process.env.ADMIN_USERNAME = config.ADMIN_USERNAME;
       process.env.ADMIN_PASSWORD = config.ADMIN_PASSWORD;
       process.env.ADMIN_JWT_SECRET = config.ADMIN_JWT_SECRET;
+      if (config.CUSTOMER_SUPER_PASSWORD) process.env.CUSTOMER_SUPER_PASSWORD = config.CUSTOMER_SUPER_PASSWORD;
     }
     adminUsername = process.env.ADMIN_USERNAME;
     adminPassword = process.env.ADMIN_PASSWORD;
     jwtSecret = process.env.ADMIN_JWT_SECRET;
+    customerSuperPassword = process.env.CUSTOMER_SUPER_PASSWORD || '';
     if (!adminUsername || !adminPassword || !jwtSecret) throw new Error('Admin credentials are not configured.');
     if (process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.DYNAMODB_TABLE_NAME) store.table();
 
@@ -148,10 +151,26 @@ function requireAdmin(req, res, next) {
   const value = req.get('authorization') || '';
   const token = value.startsWith('Bearer ') ? value.slice(7) : '';
   try {
-    req.admin = jwt.verify(token, jwtSecret);
+    const admin = jwt.verify(token, jwtSecret);
+    if (admin.role !== 'admin' || admin.sub !== adminUsername) throw new Error('Invalid admin session.');
+    req.admin = admin;
     next();
   } catch {
     res.status(401).json({error: 'Admin authentication required.'});
+  }
+}
+
+function requireCustomerDevice(req, res, next) {
+  const value = req.get('authorization') || '';
+  const token = value.startsWith('Bearer ') ? value.slice(7) : '';
+  const deviceId = String(req.body?.deviceId || '').trim();
+  try {
+    const customer = jwt.verify(token, jwtSecret);
+    if (customer.role !== 'customer-device' || customer.sub !== deviceId || !deviceId) throw new Error('Invalid device session.');
+    req.customerDeviceId = deviceId;
+    next();
+  } catch {
+    res.status(401).json({error: 'Customer access is required. Re-enter the shopkeeper password if this device session has expired.'});
   }
 }
 
@@ -219,6 +238,9 @@ app.get('/api', (_req, res) => res.json({
     health: 'GET /api/health',
     activeAlerts: 'GET /api/alerts',
     registerPushToken: 'POST /api/push-tokens',
+    verifyCustomerAccess: 'POST /api/customers/verify-access',
+    registerCustomer: 'POST /api/customers/register',
+    logoutCustomer: 'POST /api/customers/logout',
     adminDashboard: '/admin/',
   },
 }));
@@ -248,7 +270,19 @@ app.post('/api/push-tokens', asyncRoute(async (req, res) => {
   res.status(201).json({registered: true});
 }));
 
-app.post('/api/customers/register', asyncRoute(async (req, res) => {
+app.post('/api/customers/verify-access', (req, res) => {
+  const password = String(req.body?.password || '');
+  const deviceId = String(req.body?.deviceId || '').trim();
+  if (!customerSuperPassword) return res.status(503).json({error: 'Shopkeeper access password is not configured on the backend.'});
+  if (!deviceId || deviceId.length > 200) return res.status(400).json({error: 'A valid device ID is required.'});
+  if (!password || password.length > 256 || !safeEqual(password, customerSuperPassword)) {
+    return res.status(401).json({error: 'Incorrect shopkeeper password.'});
+  }
+  const accessToken = jwt.sign({role: 'customer-device'}, jwtSecret, {subject: deviceId, expiresIn: '3650d'});
+  res.set('Cache-Control', 'no-store').json({accessToken, expiresIn: 315360000});
+});
+
+app.post('/api/customers/register', requireCustomerDevice, asyncRoute(async (req, res) => {
   const mobile = String(req.body?.mobile || '').replace(/\D/g, '');
   const fcmToken = String(req.body?.fcmToken || '').trim() || null;
   const deviceId = String(req.body?.deviceId || '').trim();
@@ -261,6 +295,12 @@ app.post('/api/customers/register', asyncRoute(async (req, res) => {
   const deviceInfo = JSON.stringify(req.body?.deviceInfo || {});
   const customer = await store.upsertCustomer({mobile,deviceId,fcmToken:permissionGranted?fcmToken:null,permissionGranted,deviceInfo,now,tokenStatus});
   res.status(201).json({registered:true,pushEnabled:customer.token_status === 'active',tokenStatus:customer.token_status});
+}));
+
+app.post('/api/customers/logout', requireCustomerDevice, asyncRoute(async (req, res) => {
+  const now = isoNow();
+  const customer = await store.logoutCustomer(req.customerDeviceId, now);
+  res.set('Cache-Control', 'no-store').json({loggedOut: true, tokenDisabled: Boolean(customer)});
 }));
 
 app.post('/api/admin/login', (req, res) => {
